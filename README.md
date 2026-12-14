@@ -100,13 +100,17 @@ web-based control dashboard.
 *Actual prototype hardware and dashboard screenshots from the SENTINEL Rover project.*
   
 
+
 ## License
 
 This project is licensed under the **MIT License**.
 
-You are free to use, modify, and distribute this project's original code in accordance with the terms of the MIT License.
+Copyright (c) 2026 Raunak Jaiswal
 
-See the [LICENSE](LICENSE) file for complete details.
+You are permitted to use, modify, and distribute the original source code under the terms of the MIT License, provided that the required copyright and license notices are retained.
 
-Copyright © 2026 SENTINEL Rover Project Contributors.
+For complete licensing terms, see the [LICENSE](LICENSE) file.
+
+Third-party libraries and components are subject to their respective licenses.
+
 
