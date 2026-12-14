@@ -75,6 +75,30 @@ sentinel-surveillance-rover/
 └── README.md
 ```
 
+
+## Project Gallery
+
+Explore the SENTINEL Rover's hardware design and
+web-based control dashboard.
+
+### Hardware Overview
+
+| Front View | Left Side View | Right Side View |
+|:---:|:---:|:---:|
+| ![Front View](assets/images/front.jpeg) | ![Left Side](assets/images/left%20side.jpeg) | ![Right Side](assets/images/right%20side.jpeg) |
+
+### Top View
+
+![SENTINEL Rover Top View](assets/images/top.jpeg)
+
+### Web Control Dashboard
+
+| Manual Control Mode | Autonomous Mode |
+|:---:|:---:|
+| ![Manual Dashboard](assets/images/manual%20DB.jpeg) | ![Auto Dashboard](assets/images/auto%20DB.jpeg) |
+
+*Actual prototype hardware and dashboard screenshots from the SENTINEL Rover project.*
+  
 ## License
 
 No license has been selected. All rights reserved by default until the project owner chooses a license.
