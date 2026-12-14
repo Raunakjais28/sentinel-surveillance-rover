@@ -1,5 +1,5 @@
 // SENTINEL ROVER - ESP32-CAM (AI THINKER)
-// One-file sketch: fixed IP + MJPEG live stream + JPEG capture + onboard flash LED
+// Stable fixed-IP MJPEG stream, JPEG capture, flash LED, and Wi-Fi reconnect.
 // Light endpoints: GET /light/on, /light/off, /light/status. Auto-off: 60 seconds.
 // Safety: onboard LED is for short-term illumination, not a continuous headlight.
 // Camera WiFi: Hybrid_Robot  |  Camera IP: 192.168.4.200
@@ -9,10 +9,10 @@
 #include "esp_camera.h"
 #include "esp_http_server.h"
 
-// --- Robot ESP32 DevKit's Access Point ---
-// Must match SENTINEL_AP_SSID and SENTINEL_AP_PASSWORD in rover secrets.h.
+// --- Robot ESP32 DevKit access point ---
+// Use a private secrets.h file; AP credentials must match the rover sketch.
 #if !__has_include("secrets.h")
-  #error "Missing secrets.h: copy secrets.example.h to secrets.h and configure Wi-Fi."
+  #error "Missing secrets.h: copy secrets.example.h to secrets.h and configure Wi-Fi locally."
 #endif
 #include "secrets.h"
 const char* WIFI_SSID = SENTINEL_CAMERA_WIFI_SSID;
@@ -54,6 +54,15 @@ void setFlashLed(bool enabled) {
 
 httpd_handle_t pageServer = NULL;
 httpd_handle_t streamServer = NULL;
+
+// Connection management: keep the HTTP server running across short Wi-Fi drops.
+// If startup occurs before the rover AP is ready, reconnect from loop() rather
+// than returning permanently from setup().
+constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 7000UL;
+constexpr uint32_t HTTP_SERVER_RETRY_INTERVAL_MS = 5000UL;
+uint32_t lastWifiRetryAt = 0;
+uint32_t lastServerRetryAt = 0;
+bool wasWifiConnected = false;
 
 const char INDEX_HTML[] PROGMEM = R"HTML(
 <!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -168,7 +177,7 @@ esp_err_t streamHandler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
   char header[80];
-  while (true) {
+  while (WiFi.status() == WL_CONNECTED) {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) { result = ESP_FAIL; break; }
     int n = snprintf(header, sizeof(header),
@@ -184,11 +193,14 @@ esp_err_t streamHandler(httpd_req_t *req) {
 }
 
 void startServers() {
-  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-  config.server_port = 80;
-  config.max_uri_handlers = 8;
-  config.stack_size = 8192;
-  if (httpd_start(&pageServer, &config) == ESP_OK) {
+  // Register handlers once; do not create duplicate server tasks on reconnect.
+  if (pageServer == NULL) {
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 80;
+    config.max_uri_handlers = 8;
+    config.stack_size = 8192;
+    config.lru_purge_enable = true;
+    if (httpd_start(&pageServer, &config) == ESP_OK) {
     httpd_uri_t indexUri = { .uri = "/", .method = HTTP_GET, .handler = indexHandler, .user_ctx = NULL };
     httpd_uri_t captureUri = { .uri = "/capture", .method = HTTP_GET, .handler = captureHandler, .user_ctx = NULL };
     httpd_register_uri_handler(pageServer, &indexUri);
@@ -200,14 +212,23 @@ void startServers() {
     httpd_register_uri_handler(pageServer, &lightOnUri);
     httpd_register_uri_handler(pageServer, &lightOffUri);
     httpd_register_uri_handler(pageServer, &lightStatusUri);
+    } else {
+      Serial.println("Camera HTTP server (port 80) could not start; will retry.");
+    }
   }
-  httpd_config_t streamConfig = HTTPD_DEFAULT_CONFIG();
-  streamConfig.server_port = 81;
-  streamConfig.ctrl_port += 1;
-  streamConfig.stack_size = 8192;
-  if (httpd_start(&streamServer, &streamConfig) == ESP_OK) {
+  if (streamServer == NULL) {
+    httpd_config_t streamConfig = HTTPD_DEFAULT_CONFIG();
+    streamConfig.server_port = 81;
+    streamConfig.ctrl_port += 1;
+    streamConfig.stack_size = 8192;
+    streamConfig.send_wait_timeout = 3;
+    streamConfig.lru_purge_enable = true;
+    if (httpd_start(&streamServer, &streamConfig) == ESP_OK) {
     httpd_uri_t streamUri = { .uri = "/stream", .method = HTTP_GET, .handler = streamHandler, .user_ctx = NULL };
     httpd_register_uri_handler(streamServer, &streamUri);
+    } else {
+      Serial.println("Camera stream server (port 81) could not start; will retry.");
+    }
   }
 }
 
@@ -259,25 +280,16 @@ void setup() {
   }
 
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);       // Reduces latency/stalls in continuous MJPEG video.
+  WiFi.setAutoReconnect(true);
   if (!WiFi.config(CAMERA_IP, GATEWAY_IP, SUBNET)) {
     Serial.println("Warning: static IP setup failed");
   }
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting to Hybrid_Robot");
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts++ < 40) {
-    delay(500);
-    Serial.print(".");
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\nWi-Fi connection failed. Check robot ESP32 AP.");
-    return;
-  }
-  Serial.println("\nCamera connected!");
-  Serial.print("IP: http://"); Serial.println(WiFi.localIP());
-  startServers();
-  Serial.println("Live stream: http://192.168.4.200:81/stream");
-  Serial.println("Photo: http://192.168.4.200/capture");
+  lastWifiRetryAt = millis();
+  Serial.println("Connecting to Hybrid_Robot. Automatic retry enabled.");
+  // Do not block or return when the rover AP is initially unavailable.
+  // loop() connects to Wi-Fi and starts the web servers once ready.
 }
 
 void loop() {
@@ -285,5 +297,33 @@ void loop() {
   if (flashIsOn && (uint32_t)(millis() - flashOnAt) >= FLASH_MAX_ON_MS) {
     setFlashLed(false);
   }
+
+  const bool connected = (WiFi.status() == WL_CONNECTED);
+  if (connected != wasWifiConnected) {
+    wasWifiConnected = connected;
+    if (connected) {
+      Serial.print("CAM Wi-Fi CONNECTED. IP: ");
+      Serial.println(WiFi.localIP());
+      Serial.println("Stream: http://192.168.4.200:81/stream");
+    } else {
+      Serial.println("CAM Wi-Fi DISCONNECTED. Reconnection pending.");
+      // Do not shut down HTTP tasks: sockets are recreated on reconnection.
+    }
+  }
+
+  if (!connected && (uint32_t)(millis() - lastWifiRetryAt) >= WIFI_RETRY_INTERVAL_MS) {
+    lastWifiRetryAt = millis();
+    Serial.println("CAM Wi-Fi reconnect attempt...");
+    // WiFi.reconnect() usually succeeds for an already-configured station.
+    // WiFi.begin() is also used when the first connection never succeeded.
+    if (!WiFi.reconnect()) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+
+  if (connected && (pageServer == NULL || streamServer == NULL) &&
+      (uint32_t)(millis() - lastServerRetryAt) >= HTTP_SERVER_RETRY_INTERVAL_MS) {
+    lastServerRetryAt = millis();
+    startServers();
+  }
+
   delay(100);
 }

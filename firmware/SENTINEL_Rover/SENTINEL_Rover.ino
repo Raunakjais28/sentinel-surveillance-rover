@@ -31,7 +31,8 @@
  *
  * Keep private Wi-Fi credentials out of any public repository.
  *
- * Revision: SENTINEL branding and safe AUTO photo capture (2026-12-13).
+ * Revision: Wi-Fi reconnection and hotspot support (2026-12-14).
+ * Public repository edition: credentials separated into secrets.h.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -39,14 +40,16 @@
 #include <LittleFS.h>
 
 // Network configuration -----------------------------------------------------
-// The rover's Access Point remains mandatory for dashboard and camera access.
-// Optional station mode keeps the existing phone-hotspot connection available.
-// In AP+STA mode, connecting to a hotspot may change the AP radio channel;
-// check ESP32-CAM reconnection if the phone hotspot is reconfigured.
-// Copy secrets.example.h to secrets.h and set the values locally.
-// Never commit secrets.h to GitHub; see .gitignore at repository root.
+// The ESP32 hosts the Hybrid_Robot access point for camera and dashboard
+// traffic. Station mode additionally joins the user's 2.4 GHz phone hotspot.
+// Both interfaces share a single Wi-Fi radio/channel; hotspot channel changes
+// can interrupt ESP32-CAM connectivity. Keep hotspot settings stable.
+//
+// Credentials are provided through a private, locally created secrets.h.
+// Copy secrets.example.h to secrets.h in THIS sketch folder. Never commit
+// secrets.h or paste configured credentials into tracked source files.
 #if !__has_include("secrets.h")
-  #error "Missing secrets.h: copy secrets.example.h to secrets.h and configure Wi-Fi."
+  #error "Missing secrets.h: copy secrets.example.h to secrets.h and configure Wi-Fi locally."
 #endif
 #include "secrets.h"
 
@@ -653,7 +656,7 @@ h2{font-size:16px;margin:0 0 13px}
     <button value="delete" type="submit" class="danger">DELETE</button>
   </form>
 </dialog>
-<script src="/app.js?v=30" defer></script>
+<script src="/app.js?v=31" defer></script>
 </body></html>
 )HTML";
 
@@ -670,6 +673,7 @@ const CAMERA='http://192.168.4.200';
 const $=id=>document.getElementById(id);
 let robotMode='MANUAL',locked=false,motorReady=false,autoMotorArmed=false,streamRequested=false,statusFailed=false;
 let cameraRetryDone=false,cameraCORSFallback=false;
+let cameraNeedsRecovery=false,cameraProbeFailures=0,cameraProbeBusy=false;
 let recording=null,recordCanvas=null,recordTimer=null,recordMaxTimer=null,recordStream=null,recordChunks=[];
 const MAX_RECORD_MS=300000;
 // Pointer IDs allow two fingers: FORWARD + LEFT, or BACKWARD + RIGHT.
@@ -906,14 +910,22 @@ async function refreshCameraLight() {
 setInterval(refreshCameraLight,5000);
 refreshCameraLight();
 // Existing camera live/recording controls are retained.
+function connectStreamImage(){
+  // Refresh the MJPEG URL to release stale sockets after camera Wi-Fi recovery.
+  cameraRetryDone=false;
+  cameraCORSFallback=false;
+  const img=$('stream');
+  img.removeAttribute('src');
+  img.crossOrigin='anonymous';
+  img.style.display='block';
+  $('cameraHint').style.display='none';
+  img.src=CAMERA+':81/stream?t='+Date.now();
+}
 function startStream(){
   stopStream();
-  streamRequested=true;cameraRetryDone=false;cameraCORSFallback=false;
-  $('cameraHint').style.display='none';
-  const img=$('stream');img.style.display='block';
-  img.crossOrigin='anonymous';
-  img.src=CAMERA+':81/stream'; // ESP32-CAM's CORS-enabled MJPEG endpoint.
-  notice('Connecting CAM... Close other camera tabs if stream is occupied.');
+  streamRequested=true;
+  connectStreamImage();
+  notice('Connecting CAM... Close other camera stream tabs.');
 }
 function retryStreamNoCORS(){
   // Some ESP32-CAM builds omit CORS even though direct MJPEG works.
@@ -923,7 +935,7 @@ function retryStreamNoCORS(){
   cameraRetryDone=true;cameraCORSFallback=true;
   img.removeAttribute('src');img.removeAttribute('crossorigin');
   img.style.display='block';
-  img.src=CAMERA+':81/stream';
+  img.src=CAMERA+':81/stream?fallback='+Date.now();
   notice('CAM retrying in display-only mode. Video recording may require CORS.');
 }
 function showCameraPage(){
@@ -936,6 +948,8 @@ function showCameraPage(){
 function stopStream(){
   if(recording)stopRecording();
   streamRequested=false;
+  cameraNeedsRecovery=false;
+  cameraProbeFailures=0;
   $('stream').removeAttribute('src');$('stream').style.display='none';
   $('cameraFrame').removeAttribute('src');$('cameraFrame').style.display='none';
   $('cameraHint').style.display='flex';
@@ -945,10 +959,46 @@ $('stream').onerror=()=>{
   if(!streamRequested)return;
   if(recording)stopRecording();
   if(!cameraRetryDone){retryStreamNoCORS();return;}
+  // A failed stream does not require repeated manual taps on LIVE.
+  cameraNeedsRecovery=true;
   $('cameraHint').style.display='flex';
-  $('cameraHint').textContent='CAM OFFLINE - try LIVE';
-  notice('CAM unavailable. Join Hybrid_Robot Wi-Fi, close direct stream tabs, verify 192.168.4.200:81/stream, then press LIVE.');
+  $('cameraHint').textContent='CAM RECONNECTING...';
+  notice('CAM unavailable. Retrying automatically; check camera Wi-Fi/power if it persists.');
 };
+// A small CORS-enabled camera endpoint indicates whether the camera is reachable.
+// Two failed probes prevent a single delayed response from disrupting video.
+async function checkCameraHealth(){
+  if(!streamRequested || document.hidden || cameraProbeBusy)return;
+  cameraProbeBusy=true;
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),3000);
+  try{
+    const response=await fetch(CAMERA+'/light/status?ping='+Date.now(),
+      {cache:'no-store',signal:controller.signal});
+    if(!response.ok)throw Error('Camera HTTP '+response.status);
+    cameraProbeFailures=0;
+    if(cameraNeedsRecovery){
+      cameraNeedsRecovery=false;
+      connectStreamImage();
+      notice('CAM reconnected; restoring live stream...');
+    }
+  }catch(error){
+    cameraProbeFailures++;
+    if(cameraProbeFailures>=2 && !cameraNeedsRecovery){
+      cameraNeedsRecovery=true;
+      if(recording)stopRecording(); // Do not silently generate a broken video.
+      $('stream').removeAttribute('src');
+      $('stream').style.display='none';
+      $('cameraHint').style.display='flex';
+      $('cameraHint').textContent='CAM RECONNECTING...';
+      notice('Camera temporarily offline. Automatic recovery is active.');
+    }
+  }finally{
+    clearTimeout(timeout);
+    cameraProbeBusy=false;
+  }
+}
+setInterval(checkCameraHealth,5000);
 /**
  * Take one JPEG in either MANUAL or AUTO mode.
  * The controller stops motors before any camera fetch/flash write. AUTO only
@@ -1504,10 +1554,14 @@ void setup() {
   const bool apStarted=WiFi.softAP(ROBOT_SSID,ROBOT_PASS);
   Serial.printf("Robot AP: %s\n", apStarted?"STARTED":"FAILED");
   Serial.print("Robot AP IP: ");Serial.println(WiFi.softAPIP());
-  if (ENABLE_STA_HOTSPOT && strlen(HOTSPOT_PASS)>0) {
-    Serial.print("Phone hotspot SSID: ");Serial.println(HOTSPOT_SSID);
-    Serial.println("Connecting in background (requires 2.4GHz hotspot)...");
-    WiFi.begin(HOTSPOT_SSID,HOTSPOT_PASS);
+  if (ENABLE_STA_HOTSPOT) {
+    if (HOTSPOT_SSID[0] == '\0') {
+      // Keep the rover AP active while the user configures the hotspot.
+      Serial.println("HOTSPOT NOT CONFIGURED: set SENTINEL_HOTSPOT_SSID in local secrets.h.");
+    } else {
+      WiFi.begin(HOTSPOT_SSID, HOTSPOT_PASS);
+      Serial.println("Connecting to 2.4 GHz phone hotspot (non-blocking)...");
+    }
   }
   server.on("/", HTTP_GET, [](){
     server.sendHeader("Cache-Control", "no-store, max-age=0");
@@ -1539,7 +1593,7 @@ void setup() {
 void loop() {
   server.handleClient();
   // Print only transitions; useful when checking phone hotspot's device list.
-  if (ENABLE_STA_HOTSPOT) {
+  if (ENABLE_STA_HOTSPOT && HOTSPOT_SSID[0] != '\0') {
     static int previousStationState=-1;
     const int state=(WiFi.status()==WL_CONNECTED)?1:0;
     if (state!=previousStationState) {

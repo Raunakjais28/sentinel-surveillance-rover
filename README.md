@@ -9,6 +9,8 @@ ESP32-based Wi-Fi surveillance rover with manual differential-drive control, ser
 | Subsystem | Capability |
 |---|---|
 | Remote control | Responsive web dashboard at `http://192.168.4.1`; manual press-and-hold driving |
+| Wi-Fi operation | Local `Hybrid_Robot` AP plus optional 2.4 GHz phone-hotspot connection (AP+STA); private credential files |
+| Camera reliability | ESP32-CAM Wi-Fi reconnect and dashboard video stream recovery attempts |
 | Autonomous mode | Front/left/right HC-SR04 scanning; 30 cm obstacle threshold; explicit ARM/DISARM |
 | Camera | ESP32-CAM live MJPEG stream (`192.168.4.200:81/stream`) and JPEG capture |
 | Media | Photo gallery on rover flash and browser-side video recording, where supported |
@@ -37,6 +39,10 @@ Phone / Laptop (web browser)
 4. Optionally upload `firmware/SENTINEL_Camera/SENTINEL_Camera.ino` with **AI Thinker ESP32-CAM**; preserve the working camera sketch if reflashing is unnecessary.
 5. With motor battery physically disconnected, verify the dashboard, sensor readings, photo capture, camera light, and stop/arm indicators.
 
+## Latest firmware revision
+
+The repository includes the latest rover **hotspot restore** revision and the ESP32-CAM **Wi-Fi auto-reconnect** revision, both with credentials removed from tracked code. See [Update notes](docs/UPDATE_NOTES.md) for the changes and testing limitations. Existing boards do not need reflashing just to update the GitHub repository.
+
 ## How AUTO responds
 
 - Front distance **over 30 cm**: may command forward when explicitly ARMED.
@@ -63,6 +69,7 @@ sentinel-surveillance-rover/
 ├── docs/
 │   ├── WIRING.md
 │   ├── WIFI_CONFIGURATION.md
+│   ├── UPDATE_NOTES.md
 │   └── SAFETY.md
 ├── .gitignore
 └── README.md
